@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.22 — 2026-12-08
+
+- fix: stop repeating the same per-session read failure every scan
+
+
 ## 2.4.21 — 2026-11-16
 
 - docs: say what retiring a fold actually means, and how to reset
