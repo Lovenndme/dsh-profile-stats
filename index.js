@@ -1652,6 +1652,8 @@ export function createController(ctx) {
     scanning: false,
     progress: { done: 0, total: 0 },
     errors: {},
+    /** 每个会话上一次已经打过的错误文案：同样是坏会话，连续几轮报同一句话没必要，见下面的失败分支。 */
+    loggedErrors: {},
     inflight: null,
     lastKick: 0,
     /** 本轮是不是「首次全量扫描」（缓存为空、或上次首扫被打断）。只有这种扫描页面才显示进度。 */
@@ -1742,6 +1744,7 @@ export function createController(ctx) {
           state.dirty = true
         }
         for (const id of Object.keys(state.errors)) if (!ids.has(id)) delete state.errors[id]
+        for (const id of Object.keys(state.loggedErrors)) if (!ids.has(id)) delete state.loggedErrors[id]
         // 「继承前缀的原件还在不在」看缓存里的会话 + 这一轮列出来的会话：
         // 退役保留的老会话也要算在，否则删掉原件后副本的前缀会被补回、和原件重复计一次；
         // 新会话是这一轮才折出来的，必须在列出来时就记上，否则同一轮里副本会把它当成「原件已不在」而补回前缀。
@@ -1793,12 +1796,16 @@ export function createController(ctx) {
               stats.foldMs += Date.now() - _t1
               stats.events += Array.isArray(snapshot && snapshot.events) ? snapshot.events.length : 0
               delete state.errors[target.id]
+              delete state.loggedErrors[target.id]
             } catch (error) {
-              state.errors[target.id] = error && error.message ? String(error.message) : String(error)
-              console.warn(
-                `[dsh-profile-stats] 会话 ${target.id} 折叠失败：`,
-                error && error.message ? error.message : error,
-              )
+              const message = error && error.message ? String(error.message) : String(error)
+              state.errors[target.id] = message
+              // 读不出来的老会话每轮都会重试（页面上的失败数照常显示），但日志只在「这句话还没打过」时留下：
+              // 连续几轮报同一句只会把终端刷满；错因变了、或者恢复成功之后又坏，都算新情况，要重新报。
+              if (state.loggedErrors[target.id] !== message) {
+                state.loggedErrors[target.id] = message
+                console.warn(`[dsh-profile-stats] 会话 ${target.id} 折叠失败：`, message)
+              }
             }
             done += 1
             state.progress = { done, total: pending.length }

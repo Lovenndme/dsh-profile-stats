@@ -376,6 +376,46 @@ test('createController：listSessions 抛错时扫描不卡死，恢复后能继
   assert.equal(controller.snapshotBody().totals.tokens, 350)
 })
 
+test('createController：同一个会话连续失败只报一次，换错因或恢复后再错会重新报', async (t) => {
+  const { host, controller } = await boot(t)
+  const warnings = []
+  const originalWarn = console.warn
+  console.warn = (...args) => warnings.push(args.join(' '))
+  t.after(() => {
+    console.warn = originalWarn
+  })
+  const foldWarnings = () => warnings.filter((line) => line.includes('折叠失败'))
+  const s1 = host.sessions.find((session) => session.header.id === 's1')
+
+  // 一条永远读不出来的老会话：每轮都会重试、页面的失败数一直显示，但日志只留一次。
+  s1.broken = 'cannot safely transform unclassified message source'
+  s1.live = true // 活着的会话每轮都会重读，才能验证「恢复成功之后又坏」这一条
+  await controller.scan('first')
+  assert.equal(foldWarnings().length, 1, '第一次失败要留完整日志')
+  assert.match(foldWarnings()[0], /s1/)
+  assert.equal(controller.snapshotBody().failedSessions, 1)
+
+  await controller.scan('second')
+  assert.equal(foldWarnings().length, 1, '同一会话同一个错误再失败不重复打日志')
+  assert.equal(host.reads.filter((id) => id === 's1').length, 2, '日志不重复，但读取照样每轮重试')
+  assert.equal(controller.snapshotBody().failedSessions, 1, '失败数照旧显示')
+
+  // 错因变了：要重新报一次，否则改坏的方式变了也看不出来。
+  s1.broken = 'cannot safely transform unclassified message source (v2)'
+  await controller.scan('third')
+  assert.equal(foldWarnings().length, 2)
+  assert.match(foldWarnings()[1], /v2/)
+
+  // 恢复成功以后再失败：同样要重新报，不能被之前的去重挡掉。
+  delete s1.broken
+  await controller.scan('fourth')
+  assert.equal(controller.snapshotBody().failedSessions, 0, '成功后失败数归零')
+  s1.broken = 'disk read timeout'
+  await controller.scan('fifth')
+  assert.equal(foldWarnings().length, 3)
+  assert.match(foldWarnings()[2], /disk read timeout/)
+})
+
 test('createController：缓存写不进去也照常出数（缓存只是加速层）', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dps-blocker-'))
   const blocker = path.join(dir, 'not-a-dir')
