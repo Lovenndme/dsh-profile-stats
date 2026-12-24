@@ -51,7 +51,7 @@
     "url": "https://github.com/Lovenndme/dsh-profile-stats/issues"
   },
   "engines": {
-    "dsh": ">=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0"
+    "dsh": ">=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0"
   },
   "dsh": {
     "bundle": {
@@ -67,9 +67,10 @@
       "dshReleases": {
         "0.2.1-rc.5": "verified",
         "0.3.0-rc.1": "verified",
-        "0.3.0-rc.2": "verified"
+        "0.3.0-rc.2": "verified",
+        "0.4.0-alpha.1": "verified"
       },
-      "note": "Host half uses ctx.sessionQuery (listSessions / readSession incl. inheritedEventCount) and ctx.webServer.register; client half uses slots.inject/register plus the locale service. On a host without those APIs the plugin fails to load instead of showing wrong numbers. 0.3.0-rc.1 and 0.3.0-rc.2 were verified by folding the same session logs on both hosts: the snapshots were identical."
+      "note": "Host half uses ctx.sessionQuery (listSessions / readSession incl. inheritedEventCount) and ctx.webServer.register; client half uses slots.inject/register plus the locale service. On a host without those APIs the plugin fails to load instead of showing wrong numbers. 0.3.0-rc.1 and 0.3.0-rc.2 were verified by folding the same session logs on both hosts: the snapshots were identical. 0.4.0-alpha.1 was verified live: the packed tarball passed the 0.4.0 plugin gate, the web profile booted, and GET /api/dsh-profile-stats/snapshot answered 200 ok with a completed scan; the session-query and slot/locale types it uses are unchanged from 0.3."
     }
   }
 }

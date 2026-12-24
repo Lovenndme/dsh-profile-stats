@@ -11,7 +11,7 @@
 <a href="https://www.npmjs.com/package/dsh-profile-stats"><img src="https://img.shields.io/npm/dm/dsh-profile-stats?style=flat-square&labelColor=1F2328&logo=npm&logoColor=white" alt="npm 下载量"></a>
 <a href="https://github.com/Lovenndme/dsh-profile-stats/actions/workflows/publish-pending.yml"><img src="https://img.shields.io/github/actions/workflow/status/Lovenndme/dsh-profile-stats/publish-pending.yml?branch=main&style=flat-square&label=release&labelColor=1F2328" alt="发布状态"></a>
 <a href="./LICENSE"><img src="https://img.shields.io/npm/l/dsh-profile-stats?style=flat-square&labelColor=1F2328&color=blue" alt="MIT 许可"></a>
-<img src="https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.5%20%3C0.3.0--0%20%7C%7C%20%3E%3D0.3.0--rc.1%20%3C0.4.0--0-38BDF8?style=flat-square&labelColor=1F2328" alt="dsh >=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0">
+<img src="https://img.shields.io/badge/dsh-%3E%3D0.2.1--rc.5%20%3C0.3.0--0%20%7C%7C%20%3E%3D0.3.0--rc.1%20%3C0.4.0--0%20%7C%7C%20%3E%3D0.4.0--alpha.1%20%3C0.5.0--0-38BDF8?style=flat-square&labelColor=1F2328" alt="dsh >=0.2.1-rc.5 <0.3.0-0 || >=0.3.0-rc.1 <0.4.0-0 || >=0.4.0-alpha.1 <0.5.0-0">
 <a href="https://github.com/Lovenndme/awesome-dsh-plugin"><img src="https://img.shields.io/badge/dsh%20plugin-listed-EA4AAA?style=flat-square&labelColor=1F2328" alt="已收录于 awesome-dsh-plugin"></a>
 </p>
 
@@ -194,7 +194,7 @@ Token 花在了哪里：环形图中间是总用量，旁边列出八类内容�
 
 | 项 | 要求 |
 |---|---|
-| dsh | `>= 0.2.1-rc.5 < 0.3.0` · `>= 0.3.0-rc.1 < 0.4.0`（已在 `0.2.1-rc.5`、`0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.2` 上验证） |
+| dsh | `>= 0.2.1-rc.5 < 0.3.0` · `>= 0.3.0-rc.1 < 0.4.0` · `>= 0.4.0-alpha.1 < 0.5.0`（已在 `0.2.1-rc.5`、`0.2.2-rc.5`、`0.3.0-rc.1`、`0.3.0-rc.2`、`0.4.0-alpha.1` 上验证） |
 | 其他插件 | 无 |
 | 运行时依赖 | 零 |
 
