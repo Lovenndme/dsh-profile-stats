@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.24 — 2026-12-24
+
+- feat: support DSH 0.4 (0.4.0-alpha.1)
+
+
 ## 2.4.23 — 2026-12-15
 
 - feat: support DSH 0.3 (0.3.0-rc.1 / rc.2)
