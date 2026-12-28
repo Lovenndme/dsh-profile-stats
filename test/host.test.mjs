@@ -8,6 +8,7 @@ import { apply, createController, readCache, HEAVY_REFRESH_MS, HEAVY_SESSION_EVE
 import {
   assistantEvent,
   createFakeHost,
+  createFakeLiveSession,
   turnEndEvent,
   turnStartEvent,
   waitFor,
@@ -324,6 +325,98 @@ test('createController：超长会话结束后即使还在冷却期也补读一�
   host.reads.length = 0
   await controller.scan('after')
   assert.deepEqual(host.reads, [], '结束并补读之后不再重读')
+})
+
+/** 让出一次宏任务：等 finalizeLive 里 readEvents 的微任务链跑完。 */
+const tick = () => new Promise((resolve) => setTimeout(resolve, 0))
+
+test('createController：活会话走内存事件续折，不调用 readSession 整份重读', async (t) => {
+  const header = { id: 'live1', createdAt: at(11, 5) }
+  const sessions = [{ header, live: true, events: [] }]
+  const liveById = new Map()
+  const { host, controller } = await boot(t, { sessions, services: { sessions: { get: (id) => liveById.get(id) } } })
+  const live = createFakeLiveSession(host, {
+    header,
+    events: [
+      assistantEvent({ seq: 0, time: at(11, 5), input: 100, output: 50, total: 150, provider: 'alpha', model: 'deepseek-v4-1-flash' }),
+      turnStartEvent({ seq: 1, time: at(11, 5), turn: 't1' }),
+    ],
+  })
+  liveById.set('live1', live)
+
+  // 首次扫描：从活会话内存里的事件折基线，不走 sessionQuery.readSession（那条路要整份解压 + 克隆）
+  await controller.scan('first')
+  assert.deepEqual(host.reads, [], '活会话不调用 readSession')
+  assert.deepEqual(live.readCalls, [[0, 2]])
+  assert.equal(controller.snapshotBody().totals.tokens, 150)
+  assert.equal(controller.state.cache.sessions.live1.seq, 1)
+  assert.equal(controller.state.cache.sessions.live1.live, true)
+
+  // 新提交一条事件：session/event 当场折进去，下一轮扫描一条也不用再读
+  live.append(assistantEvent({ seq: 2, time: at(11, 6), input: 60, output: 40, total: 100, provider: 'alpha', model: 'deepseek-v4-1-flash' }))
+  await controller.scan('second')
+  assert.deepEqual(live.readCalls, [[0, 2]], '监听器已把新事件折完，扫描无需再读')
+  assert.deepEqual(host.reads, [])
+  assert.equal(controller.state.cache.sessions.live1.seq, 2)
+  assert.equal(controller.snapshotBody().totals.tokens, 250)
+
+  // 监听器漏掉的（没派发 session/event）：扫描只补读尾部那几条，不整份重读
+  live.events.push(
+    assistantEvent({ seq: 3, time: at(11, 6), input: 10, output: 5, provider: 'alpha', model: 'deepseek-v4-1-flash' }),
+    assistantEvent({ seq: 4, time: at(11, 6), input: 10, output: 5, provider: 'alpha', model: 'deepseek-v4-1-flash' }),
+  )
+  await controller.scan('third')
+  assert.deepEqual(live.readCalls, [[0, 2], [3, 5]], '只补读了漏掉的那一段')
+  assert.deepEqual(host.reads, [])
+  assert.equal(controller.snapshotBody().totals.tokens, 280)
+})
+
+test('createController：活会话结束（session/disposed）时用内存续折收尾，不再整份重读', async (t) => {
+  const header = { id: 'live1', createdAt: at(11, 5) }
+  const sessions = [{ header, live: true, events: [] }]
+  const liveById = new Map()
+  const { host, controller } = await boot(t, { sessions, services: { sessions: { get: (id) => liveById.get(id) } } })
+  const live = createFakeLiveSession(host, {
+    header,
+    events: [assistantEvent({ seq: 0, time: at(11, 5), input: 100, output: 50, total: 150, provider: 'alpha', model: 'deepseek-v4-1-flash' })],
+  })
+  liveById.set('live1', live)
+  await controller.scan('first')
+
+  // 结束前最后写了一条（没走 session/event）：disposed 收尾时把这段尾巴折进去并标成结束
+  live.events.push(assistantEvent({ seq: 1, time: at(11, 6), input: 40, output: 10, total: 50, provider: 'alpha', model: 'deepseek-v4-1-flash' }))
+  liveById.delete('live1')
+  host.sessions[0].live = false
+  host.emit('session/disposed', live)
+  await tick()
+
+  host.reads.length = 0
+  await controller.scan('ended')
+  assert.deepEqual(host.reads, [], '结束收尾后不再整份重读')
+  assert.deepEqual(live.readCalls, [[0, 1], [1, 2]])
+  const fold = controller.state.cache.sessions.live1
+  assert.equal(fold.live, false)
+  assert.equal(fold.seq, 1)
+  assert.equal(controller.snapshotBody().totals.tokens, 200)
+})
+
+test('createController：活会话内存续折失败时退回 readSession 整份读', async (t) => {
+  const header = { id: 'live1', createdAt: at(11, 5) }
+  const events = [assistantEvent({ seq: 0, time: at(11, 5), input: 100, output: 50, total: 150, provider: 'alpha', model: 'deepseek-v4-1-flash' })]
+  const sessions = [{ header, live: true, events }]
+  const liveById = new Map()
+  const { host, controller } = await boot(t, { sessions, services: { sessions: { get: (id) => liveById.get(id) } } })
+  const live = createFakeLiveSession(host, { header, events })
+  live.readEvents = async () => {
+    throw new Error('readEvents boom')
+  }
+  liveById.set('live1', live)
+
+  await controller.scan('first')
+  assert.deepEqual(host.reads, ['live1'], '内存续折走不通就退回整份读取')
+  assert.equal(controller.snapshotBody().totals.tokens, 150)
+  assert.equal(controller.state.errors.live1, undefined)
+  assert.equal(controller.snapshotBody().failedSessions, 0)
 })
 
 test('createController：删掉的坏会话不再一直算「读失败」', async (t) => {

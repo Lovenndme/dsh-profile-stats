@@ -51,14 +51,22 @@ Host half (`index.js`):
 - `POST /api/dsh-profile-stats/update` — request the in-panel update (registry installs only)
 - `POST /api/dsh-profile-stats/alias` — `{ provider, name }` sets a provider's display name; an empty name removes it
 - `POST /api/dsh-profile-stats/billing` — `{ provider, billing }` sets a provider's billing method; `null` returns it to the default
-- Reads sessions through `ctx.sessionQuery` (`listSessions`, `readSession`), folds each session and caches
-  the fold; only sessions that are still running or were never folded get re-read.
-- Long sessions are read one at a time. A session whose last fold reached 5,000 events (`seq + 1 >= 5000`) is
-  read on its own, never alongside another `readSession` call, because the host decompresses and clones the
-  whole event list on every read. While such a session is still live it is re-read at most once every 30
-  minutes instead of on every top-up; the refresh button, a session that has just ended, and the first scan
-  after a host restart still read it immediately. This only schedules reads differently — what is folded, the
-  cache format and every number stay the same.
+- Reads sessions through `ctx.sessionQuery` (`listSessions`, `readSession`) and folds each session once; a
+  finished session's fold is reused from the cache and never re-read.
+- Sessions that are still alive are not re-read through `readSession` at all: the host keeps a live
+  session's events in memory (`ctx.sessions`), so the host folds them incrementally. `session/event` feeds
+  each committed event into the fold; a scan catches up any missed range with `session.readEvents(fromSeq,
+  toSeq)` (a reference slice of the in-memory log, no clone), and the first scan after a host start folds a
+  live session from its in-memory events once. When a session is disposed its last tail is folded the same
+  way and the fold is marked finished. If a live session cannot be reached or read that way the scan falls
+  back to `readSession`. This changes only how events are fed into the fold — the fold, the cache format and
+  every number stay the same.
+- Backstop for the full `readSession` calls that remain (cold sessions never folded, fallback reads,
+  sessions that ended while the plugin was not following them): a session whose last fold reached 5,000
+  events (`seq + 1 >= 5000`) is read on its own, never alongside another `readSession` call, because the host
+  decompresses and clones the whole event list on every read. While such a session is still live it is read
+  at most once every 30 minutes; the refresh button, a session that has just ended, and the first scan after
+  a host restart still read it immediately.
 - A session that disappears from `listSessions` (deleted, or archived elsewhere) keeps its fold in the cache
   with `retired: true` instead of being dropped: its log is gone from disk, so the fold cannot be rebuilt, and
   dropping it would make the totals, the spend and the active days walk backwards. A retired fold still counts
@@ -182,8 +190,9 @@ README).
 
 - Local machine only: usage from other devices or other tools never enters these logs.
 - Numbers move while a session is active; expect sub-1% drift between two scans a few minutes apart.
-- A long session (5,000+ events) that is still running can lag up to 30 minutes behind; the refresh button
-  reads it again immediately.
+- A long session (5,000+ events) that the host cannot follow incrementally while it keeps running can lag up
+  to 30 minutes behind; the refresh button reads it again immediately. Live sessions followed through
+  `session/event` do not have this lag — they update with every committed event.
 - A day is bucketed by the host's local timezone; moving machines shifts historical buckets.
 - A session whose log cannot be read is counted in `failedSessions` and skipped, never guessed.
 - A model family label describes a family (version + tier for DeepSeek), not a single model id.
