@@ -4,7 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 
-import { apply, createController, readCache } from '../index.js'
+import { apply, createController, readCache, HEAVY_REFRESH_MS, HEAVY_SESSION_EVENTS, isHeavySession } from '../index.js'
 import {
   assistantEvent,
   createFakeHost,
@@ -230,6 +230,100 @@ test('createController：扫描时还活着的会话结束后再读一次，补�
   await controller.scan('after')
   assert.deepEqual(host.reads, [])
   assert.equal(readCache().sessions.s1.tokens, 6350)
+})
+
+/** 造一个超长会话：seq 从 0 连续排到 count - 1，每一步都带用量。 */
+function bigSession(id, count, live = true) {
+  const events = []
+  for (let seq = 0; seq < count; seq += 1) {
+    events.push(assistantEvent({ seq, time: at(11, 5) + seq, input: 1, output: 1, provider: 'alpha', model: 'deepseek-v4-1-flash' }))
+  }
+  return { header: { id, createdAt: at(11, 5) }, live, events }
+}
+
+test('isHeavySession：按上次折叠的最大事件序号判断超长会话', () => {
+  assert.equal(isHeavySession(undefined), false, '没折过的会话不知道大小，按普通会话走')
+  assert.equal(isHeavySession({ complete: false, seq: HEAVY_SESSION_EVENTS + 10 }), false, '不完整的折叠结果是旧的，不算数')
+  assert.equal(isHeavySession({ complete: true, seq: HEAVY_SESSION_EVENTS - 2 }), false)
+  assert.equal(isHeavySession({ complete: true, seq: HEAVY_SESSION_EVENTS - 1 }), true, 'seq + 1 条事件到线就算超长')
+})
+
+test('createController：超长存活会话独占读取，冷却期内不再整份重读', async (t) => {
+  const big = bigSession('big', HEAVY_SESSION_EVENTS)
+  const small = {
+    header: { id: 'small', createdAt: at(11, 6) },
+    live: true,
+    events: [assistantEvent({ seq: 0, time: at(11, 6), input: 5, output: 5, provider: 'alpha', model: 'deepseek-v4-1-flash' })],
+  }
+  const { host, controller } = await boot(t, { sessions: [big, small] })
+
+  // 首次扫描：还没有缓存，不知道谁大，都按普通会话读。
+  await controller.scan('first')
+  assert.equal(controller.snapshotBody().totals.calls, HEAVY_SESSION_EVENTS + 1)
+
+  // 之后 big 有了 seq，算超长会话。用假时钟拨冷却，别真等 30 分钟。
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+
+  host.reads.length = 0
+  await controller.scan('background')
+  assert.deepEqual(host.reads, ['small'], '冷却期内的超长存活会话不重读，其它活会话照常')
+  assert.equal(controller.snapshotBody().totals.calls, HEAVY_SESSION_EVENTS + 1, '跳过的会话照旧用缓存里的折叠结果')
+
+  // 冷却到期：这一轮两个都该读，但 big 在途时不能有别的 readSession 同时在途。
+  // 假的 readSession 平时是同步返回的，这里让每次读先等一个宏任务，才观察得到「在途时有没有别人挤进来」。
+  let inflight = 0
+  let peakDuringBig = 0
+  const read = host.ctx.sessionQuery.readSession
+  host.ctx.sessionQuery.readSession = async (id) => {
+    inflight += 1
+    if (id === 'big') peakDuringBig = Math.max(peakDuringBig, inflight)
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 0))
+      if (id === 'big') peakDuringBig = Math.max(peakDuringBig, inflight)
+      return await read(id)
+    } finally {
+      inflight -= 1
+    }
+  }
+  t.mock.timers.tick(HEAVY_REFRESH_MS)
+  host.reads.length = 0
+  await controller.scan('background')
+  assert.deepEqual(host.reads, ['big', 'small'], '冷却到期后重读，超长会话排在前面')
+  assert.equal(peakDuringBig, 1, '超长会话在途时没有别的 readSession 同时在途')
+
+  // 手动刷新（forced）不受冷却限制。
+  host.reads.length = 0
+  await controller.scan('forced')
+  assert.deepEqual(host.reads, ['big', 'small'], '手动刷新照样重读超长会话')
+
+  // 宿主重启（重建控制器）：冷却只记在内存里，重启后的首轮要重读一次拿最新数字。
+  host.reads.length = 0
+  const restarted = createController(host.ctx)
+  await restarted.scan('restart')
+  assert.deepEqual(host.reads, ['big', 'small'])
+})
+
+test('createController：超长会话结束后即使还在冷却期也补读一次尾巴', async (t) => {
+  const big = bigSession('big', HEAVY_SESSION_EVENTS)
+  const { host, controller } = await boot(t, { sessions: [big] })
+  await controller.scan('first')
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
+
+  host.reads.length = 0
+  await controller.scan('cooling')
+  assert.deepEqual(host.reads, [], '冷却期内的超长存活会话不重读')
+
+  // 结束前又写了一步：这一轮必须补读，不能因为还在冷却期把它落下。
+  big.events.push(assistantEvent({ seq: HEAVY_SESSION_EVENTS, time: at(11, 6), input: 10, output: 5, provider: 'alpha', model: 'deepseek-v4-1-flash' }))
+  big.live = false
+  await controller.scan('ended')
+  assert.deepEqual(host.reads, ['big'], '结束后补读一次')
+  assert.equal(controller.state.cache.sessions.big.live, false)
+  assert.equal(controller.snapshotBody().totals.calls, HEAVY_SESSION_EVENTS + 1)
+
+  host.reads.length = 0
+  await controller.scan('after')
+  assert.deepEqual(host.reads, [], '结束并补读之后不再重读')
 })
 
 test('createController：删掉的坏会话不再一直算「读失败」', async (t) => {

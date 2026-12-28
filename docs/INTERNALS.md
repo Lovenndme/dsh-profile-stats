@@ -53,6 +53,12 @@ Host half (`index.js`):
 - `POST /api/dsh-profile-stats/billing` — `{ provider, billing }` sets a provider's billing method; `null` returns it to the default
 - Reads sessions through `ctx.sessionQuery` (`listSessions`, `readSession`), folds each session and caches
   the fold; only sessions that are still running or were never folded get re-read.
+- Long sessions are read one at a time. A session whose last fold reached 5,000 events (`seq + 1 >= 5000`) is
+  read on its own, never alongside another `readSession` call, because the host decompresses and clones the
+  whole event list on every read. While such a session is still live it is re-read at most once every 30
+  minutes instead of on every top-up; the refresh button, a session that has just ended, and the first scan
+  after a host restart still read it immediately. This only schedules reads differently — what is folded, the
+  cache format and every number stay the same.
 - A session that disappears from `listSessions` (deleted, or archived elsewhere) keeps its fold in the cache
   with `retired: true` instead of being dropped: its log is gone from disk, so the fold cannot be rebuilt, and
   dropping it would make the totals, the spend and the active days walk backwards. A retired fold still counts
@@ -176,6 +182,8 @@ README).
 
 - Local machine only: usage from other devices or other tools never enters these logs.
 - Numbers move while a session is active; expect sub-1% drift between two scans a few minutes apart.
+- A long session (5,000+ events) that is still running can lag up to 30 minutes behind; the refresh button
+  reads it again immediately.
 - A day is bucketed by the host's local timezone; moving machines shifts historical buckets.
 - A session whose log cannot be read is counted in `failedSessions` and skipped, never guessed.
 - A model family label describes a family (version + tier for DeepSeek), not a single model id.

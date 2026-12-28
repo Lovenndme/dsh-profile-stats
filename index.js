@@ -62,6 +62,16 @@ const DAY_MS = 86400000
 const BACKGROUND_CHECK_MS = 60 * 1000
 const BACKGROUND_STALE_MS = 5 * 60 * 1000
 const VIEW_STALE_MS = 60 * 1000
+/**
+ * 超长会话保护：折叠过的会话事件序号（seq 从 0 起，约等于事件条数）到这条线就算「大」。
+ * 宿主的 readSession 每次都会把整份日志解压、解析，再把每个事件克隆一遍，内存开销是日志体积的好几倍；
+ * 几个几万条事件的存活会话一起整份重读，就能把宿主进程的 JS 堆顶到 OOM（exit 134，整个宿主跟着退出）。
+ * 所以大会话一份一份读（不跟任何别的 readSession 并发），活着的按 HEAVY_REFRESH_MS 限频：
+ * 别的会话照旧每 5 分钟保鲜，它最多每 30 分钟整份重读一次。
+ */
+const HEAVY_SESSION_EVENTS = 5000
+/** 活着的大会话两次整份重读之间至少隔这么久；手动刷新（forced）不受限。 */
+const HEAVY_REFRESH_MS = 30 * 60 * 1000
 /** 扫描中途最多每 2 秒重算一次聚合、每 10 秒落一次缓存。 */
 const REBUILD_INTERVAL_MS = 2000
 const CACHE_WRITE_INTERVAL_MS = 10 * 1000
@@ -89,6 +99,14 @@ function safeKey(id) {
 /** JSON.parse 会把 "__proto__" 建成自有属性，之后再拷贝就会改到原型上：读本地文件和请求体时直接丢掉这种键。 */
 function parseJson(text) {
   return JSON.parse(text, (key, value) => (key === '__proto__' ? undefined : value))
+}
+
+/**
+ * 按上次折叠记下的最大事件序号（seq 从 0 起）判断一个会话算不算超长会话。
+ * 没折过（没有缓存）或缓存不完整的会话不知道大小，按普通会话走；折过一次之后就有 seq 了。
+ */
+function isHeavySession(fold) {
+  return Boolean(fold) && fold.complete === true && toNumber(fold.seq) + 1 >= HEAVY_SESSION_EVENTS
 }
 
 /** 按字符（不是 UTF-16 码元）截断，免得把 emoji 这类代理对切成半个。 */
@@ -1654,6 +1672,8 @@ export function createController(ctx) {
     errors: {},
     /** 每个会话上一次已经打过的错误文案：同样是坏会话，连续几轮报同一句话没必要，见下面的失败分支。 */
     loggedErrors: {},
+    /** 每个会话最近一次整份重读成功的时刻（ms）：超长存活会话的冷却用。不落盘——宿主重启后头一轮重读一次是应该的。 */
+    lastReadAt: new Map(),
     inflight: null,
     lastKick: 0,
     /** 本轮是不是「首次全量扫描」（缓存为空、或上次首扫被打断）。只有这种扫描页面才显示进度。 */
@@ -1745,6 +1765,7 @@ export function createController(ctx) {
         }
         for (const id of Object.keys(state.errors)) if (!ids.has(id)) delete state.errors[id]
         for (const id of Object.keys(state.loggedErrors)) if (!ids.has(id)) delete state.loggedErrors[id]
+        for (const id of [...state.lastReadAt.keys()]) if (!ids.has(id)) state.lastReadAt.delete(id)
         // 「继承前缀的原件还在不在」看缓存里的会话 + 这一轮列出来的会话：
         // 退役保留的老会话也要算在，否则删掉原件后副本的前缀会被补回、和原件重复计一次；
         // 新会话是这一轮才折出来的，必须在列出来时就记上，否则同一轮里副本会把它当成「原件已不在」而补回前缀。
@@ -1765,59 +1786,81 @@ export function createController(ctx) {
         }
         pending.sort((left, right) => Number(right.live) - Number(left.live))
 
+        // 超长存活会话的冷却：上一次整份重读还没到 HEAVY_REFRESH_MS 的，这一轮先跳过（缓存里的折叠结果照旧算数）。
+        // 手动刷新、刚结束要补读尾巴的会话（target.live 为 false）、退役后又回来的、缓存不全的（首次扫描）都不跳。
+        const deferred = []
+        const targets = []
+        for (const target of pending) {
+          const cached = state.cache.sessions[target.id]
+          const heavy = isHeavySession(cached)
+          const recentlyRead = Date.now() - (state.lastReadAt.get(target.id) || 0) < HEAVY_REFRESH_MS
+          if (reason !== 'forced' && target.live && heavy && cached.live === true && cached.retired !== true && recentlyRead) {
+            deferred.push(target.id)
+            continue
+          }
+          targets.push({ id: target.id, live: target.live, heavy })
+        }
+        // 超长会话单独排在前面一份一份读：它读的时候不能有别的 readSession 在途，读完让那份整份快照变成垃圾再读下一份。
+        // 普通会话照旧并行读几个（zstd 解压 + JSON 解析有 I/O 成分，串行会让冷启动白等）。
+        const heavyTargets = targets.filter((target) => target.heavy)
+        const lightTargets = targets.filter((target) => !target.heavy)
+
         /** 埋点：readSession（宿主内部解压+解析）与本插件 fold 分开计时，写 timing.log。 */
         const stats = { read: 0, readMs: 0, foldMs: 0, events: 0 }
-        state.progress = { done: 0, total: pending.length }
-        // 并行读几个会话（zstd 解压 + JSON 解析有 I/O 成分，串行会让冷启动白等）。
+        state.progress = { done: 0, total: targets.length }
         // 聚合不在这里重算（有人要快照时才算，见 currentAggregate），缓存每 10 秒才落一次盘：
         // 旧实现每 4 个会话重算、每 16 个会话写一次整份缓存，冷启动的耗时随会话数平方增长。
-        const CONCURRENCY = Math.min(8, Math.max(1, pending.length))
-        let cursor = 0
+        const CONCURRENCY = Math.min(8, Math.max(1, lightTargets.length))
         let done = 0
         let writtenAt = Date.now()
+        const readOne = async (target) => {
+          try {
+            const _t0 = Date.now()
+            const snapshot = await ctx.sessionQuery.readSession(target.id)
+            const _t1 = Date.now()
+            const fold = foldSnapshot(snapshot, excluded)
+            fold.live = target.live
+            // 会话重新出现在列表里（曾经被删掉）：foldSnapshot 折出来的是新对象，退役标记自然就没了。
+            delete fold.retired
+            state.cache.sessions[target.id] = fold
+            state.lastReadAt.set(target.id, Date.now())
+            state.dirty = true
+            stats.read += 1
+            stats.readMs += _t1 - _t0
+            stats.foldMs += Date.now() - _t1
+            stats.events += Array.isArray(snapshot && snapshot.events) ? snapshot.events.length : 0
+            delete state.errors[target.id]
+            delete state.loggedErrors[target.id]
+          } catch (error) {
+            const message = error && error.message ? String(error.message) : String(error)
+            state.errors[target.id] = message
+            // 读不出来的老会话每轮都会重试（页面上的失败数照常显示），但日志只在「这句话还没打过」时留下：
+            // 连续几轮报同一句只会把终端刷满；错因变了、或者恢复成功之后又坏，都算新情况，要重新报。
+            if (state.loggedErrors[target.id] !== message) {
+              state.loggedErrors[target.id] = message
+              console.warn(`[dsh-profile-stats] 会话 ${target.id} 折叠失败：`, message)
+            }
+          }
+          done += 1
+          state.progress = { done, total: targets.length }
+          // 每 10 秒落一次盘：首次全量扫描被打断（关应用/崩溃）时，
+          // 下次启动只需补扫剩下的部分，不必从头再来。
+          if (Date.now() - writtenAt >= CACHE_WRITE_INTERVAL_MS) {
+            writtenAt = Date.now()
+            state.cache.generatedAt = Date.now()
+            if (state.firstScan) state.cache.complete = false
+            writeCache(state.cache)
+          }
+          await yieldToLoop()
+        }
+        for (const target of heavyTargets) await readOne(target)
+        let cursor = 0
         const worker = async () => {
           for (;;) {
             const index = cursor
             cursor += 1
-            if (index >= pending.length) return
-            const target = pending[index]
-            try {
-              const _t0 = Date.now()
-              const snapshot = await ctx.sessionQuery.readSession(target.id)
-              const _t1 = Date.now()
-              const fold = foldSnapshot(snapshot, excluded)
-              fold.live = target.live
-              // 会话重新出现在列表里（曾经被删掉）：foldSnapshot 折出来的是新对象，退役标记自然就没了。
-              delete fold.retired
-              state.cache.sessions[target.id] = fold
-              state.dirty = true
-              stats.read += 1
-              stats.readMs += _t1 - _t0
-              stats.foldMs += Date.now() - _t1
-              stats.events += Array.isArray(snapshot && snapshot.events) ? snapshot.events.length : 0
-              delete state.errors[target.id]
-              delete state.loggedErrors[target.id]
-            } catch (error) {
-              const message = error && error.message ? String(error.message) : String(error)
-              state.errors[target.id] = message
-              // 读不出来的老会话每轮都会重试（页面上的失败数照常显示），但日志只在「这句话还没打过」时留下：
-              // 连续几轮报同一句只会把终端刷满；错因变了、或者恢复成功之后又坏，都算新情况，要重新报。
-              if (state.loggedErrors[target.id] !== message) {
-                state.loggedErrors[target.id] = message
-                console.warn(`[dsh-profile-stats] 会话 ${target.id} 折叠失败：`, message)
-              }
-            }
-            done += 1
-            state.progress = { done, total: pending.length }
-            // 每 10 秒落一次盘：首次全量扫描被打断（关应用/崩溃）时，
-            // 下次启动只需补扫剩下的部分，不必从头再来。
-            if (Date.now() - writtenAt >= CACHE_WRITE_INTERVAL_MS) {
-              writtenAt = Date.now()
-              state.cache.generatedAt = Date.now()
-              if (state.firstScan) state.cache.complete = false
-              writeCache(state.cache)
-            }
-            await yieldToLoop()
+            if (index >= lightTargets.length) return
+            await readOne(lightTargets[index])
           }
         }
         await Promise.all(Array.from({ length: CONCURRENCY }, () => worker()))
@@ -1825,7 +1868,7 @@ export function createController(ctx) {
         // 把「到底慢在哪」记成一行：readSession 是宿主服务内部的解压+解析，fold 是本插件自己。
         if (stats.read > 0) {
           appendTimingLog(
-            `[${new Date().toISOString()}] reason=${reason} sessions=${stats.read} events=${stats.events} readSession=${stats.readMs}ms fold=${stats.foldMs}ms total=${Date.now() - startedAt}ms concurrency=${CONCURRENCY}\n`,
+            `[${new Date().toISOString()}] reason=${reason} sessions=${stats.read} events=${stats.events} readSession=${stats.readMs}ms fold=${stats.foldMs}ms total=${Date.now() - startedAt}ms concurrency=${CONCURRENCY} heavy=${heavyTargets.length} deferred=${deferred.length}\n`,
           )
         }
         state.generatedAt = Date.now()
@@ -1834,8 +1877,8 @@ export function createController(ctx) {
         writeCache(state.cache)
         rebuild()
         console.info(
-          `[dsh-profile-stats] 扫描完成（${reason}）：会话 ${records.length} 个，重读 ${pending.length} 个，`
-          + `失败 ${Object.keys(state.errors).length} 个，用时 ${Date.now() - startedAt}ms`,
+          `[dsh-profile-stats] 扫描完成（${reason}）：会话 ${records.length} 个，重读 ${targets.length} 个，`
+          + `跳过 ${deferred.length} 个超长会话，失败 ${Object.keys(state.errors).length} 个，用时 ${Date.now() - startedAt}ms`,
         )
       } catch (error) {
         console.warn('[dsh-profile-stats] 扫描失败：', error && error.message ? error.message : error)
@@ -2288,6 +2331,9 @@ export function apply(ctx) {
  */
 export {
   CACHE_VERSION,
+  HEAVY_SESSION_EVENTS,
+  HEAVY_REFRESH_MS,
+  isHeavySession,
   toNumber,
   localDayKey,
   dayIndex,
