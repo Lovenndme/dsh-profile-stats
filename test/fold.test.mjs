@@ -5,11 +5,13 @@ import {
   MIX_KEYS,
   applyEvent,
   createContext,
+  createFoldState,
   emptyFold,
   estimateImage,
   estimateMessage,
   estimateSystem,
   estimateTools,
+  foldIntoState,
   messageCategory,
   splitByWeights,
   trackContext,
@@ -659,4 +661,43 @@ test('foldSnapshot：继承前缀里的不统计供应商也跳过', () => {
   assert.equal(kept.inheritedTokens, 50)
   assert.deepEqual(kept.inheritedPerProvider, { alpha: 50 })
   assert.equal(kept.tokens, 100)
+})
+
+test('foldIntoState：同样的事件拆成任意几段续折，结果和整份 foldSnapshot 完全一致', () => {
+  const t0 = localNoon(2026, 11, 6)
+  const snapshot = {
+    session: { id: 'chunked', createdAt: t0, cwd: '/work', parentSession: 'origin' },
+    inheritedEventCount: 2,
+    events: [
+      assistantEvent({ seq: 0, time: t0, input: 400, output: 100, provider: 'lens', model: 'deepseek-v4-1-flash' }),
+      assistantEvent({ seq: 1, time: t0, input: 40, output: 10, provider: 'alpha', model: 'deepseek-v4-1-flash' }),
+      { type: 'request/header', seq: 2, time: t0, data: { header: { tools: [{ name: 'read', description: 'd'.repeat(352), parameters: {} }] } } },
+      systemEvent(3, 384),
+      userEvent(4, 3968),
+      turnStartEvent({ seq: 5, time: t0 + 1000, turn: 't1' }),
+      callEvent(6, 'c1', 'skill'),
+      resultEvent(7, 'c1', 0, 'append', '<skill_content name="demo">' + 'x'.repeat(373)),
+      stepEvent(8, { inputTokens: 1000, cacheReadTokens: 3000, outputTokens: 300 }, [
+        { type: 'reasoning', text: 'r'.repeat(784) },
+        { type: 'tool-call', name: 'skill', arguments: 'a'.repeat(380) },
+      ], t0 + 2000),
+      // 压缩事件和它点名的 replace 消息故意拆在两段里：被顶替的消息列表得跟着续折状态跨段传下去
+      { type: 'compaction/summary', seq: 9, time: t0 + 3000, data: { shadowedSeqs: [4, 7] } },
+      userEvent(10, 1568, { kind: 'compact-checkpoint' }, { op: 'replace', startSeq: 4, endSeq: 7 }),
+      stepEvent(11, { inputTokens: 500, outputTokens: 100 }, [text(384)], t0 + 4000),
+      turnEndEvent({ seq: 12, time: t0 + 61000, turn: 't1' }),
+      null,
+      stepEvent(13, { inputTokens: 100, outputTokens: 50 }, [], t0 + 62000),
+    ],
+  }
+  const excluded = new Set(['lens'])
+  const whole = foldSnapshot(snapshot, excluded)
+  const state = createFoldState(snapshot, excluded)
+  // 不等长的段：空段、单条段、压缩与替换被切开、null 坏事件单独一段
+  for (const [from, to] of [[0, 1], [1, 1], [1, 3], [3, 4], [4, 9], [9, 10], [10, 14], [14, 15], [15, 15]]) {
+    foldIntoState(state, snapshot.events.slice(from, to))
+  }
+  assert.deepEqual(state.fold, whole)
+  assert.equal(state.fold.tokens, whole.tokens)
+  assert.ok(whole.tokens > 0, '这个用例要真的折出数来')
 })
