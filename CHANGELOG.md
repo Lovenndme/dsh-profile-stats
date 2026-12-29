@@ -1,5 +1,10 @@
 # Changelog
 
+## 2.4.25 — 2026-12-29
+
+- fix(host): fold ultra-long live sessions incrementally so they stop exhausting the host heap (#10)
+
+
 ## 2.4.24 — 2026-12-24
 
 - feat: support DSH 0.4 (0.4.0-alpha.1)
